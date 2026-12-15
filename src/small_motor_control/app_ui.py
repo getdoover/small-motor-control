@@ -17,6 +17,17 @@ class SmallMotorControlUI(ui.UI, display_name=SmallMotorControlTags.app_display_
         value=SmallMotorControlTags.is_running,
     )
 
+    # Shown only when RPM detection is enabled; the bands come from config.
+    rpm = ui.NumericVariable(
+        "Engine Speed",
+        name="rpm",
+        value=SmallMotorControlTags.rpm,
+        units="RPM",
+        precision=0,
+        form=ui.Widget.radial,
+        hidden=True,
+    )
+
     start_now = ui.Button(
         "Start Engine",
         name="start_now",
@@ -61,6 +72,13 @@ class SmallMotorControlUI(ui.UI, display_name=SmallMotorControlTags.app_display_
         name="manual_mode_warning",
         hidden=SmallMotorControlTags.manual_mode_warning_hidden,
     )
+
+    async def setup(self):
+        self.rpm.hidden = not self.config.rpm_enabled.value
+        self.rpm.ranges = [
+            ui.Range(label=label or None, min_val=low, max_val=high, colour=colour)
+            for label, low, high, colour in self.config.rpm_gauge_ranges
+        ]
 
 
 def export():

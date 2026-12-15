@@ -8,6 +8,8 @@ class SmallMotorControlTags(tags.Tags):
 
     ignition_on = tags.Boolean(default=False, live=True)
     is_running = tags.Boolean(default=False, live=True)
+    # Only published while RPM detection is enabled.
+    rpm = tags.Number(default=None, live=True)
 
     # Set by other apps to request the motor to run; cleared to let it stop.
     run_request_reason = tags.String(default=None)

@@ -17,24 +17,29 @@ STATE_NAME_LOOKUP = {
     "running_auto": "Running",
 }
 
+DEFAULT_ERROR = "Problem running engine. Most likely out of fuel"
+
+
 class SmallMotorControlState:
     state: str
 
     error_timeout = 60 * 60 * 24 * 2  # 2 days
 
-    states = [
-        {"name": "ignition_off"},
-        {"name": "error", "timeout": error_timeout, "on_timeout": "reset_error", "on_enter": "on_error", "on_exit": "clear_error"},
-        {"name": "estopped"},
-        {"name": "ignition_manual_on"},
-        {"name": "running_manual"},
-        ## These states are used when the user has pressed the start button
-        {"name": "starting_user", "timeout": 30, "on_timeout": "trigger_error"},
-        {"name": "running_user"},
-        ## These states are used when another system has requested the motor to run
-        {"name": "starting_auto", "timeout": 30, "on_timeout": "trigger_error"},
-        {"name": "running_auto"},
-    ]
+    @classmethod
+    def build_states(cls, start_timeout: float = 30):
+        return [
+            {"name": "ignition_off"},
+            {"name": "error", "timeout": cls.error_timeout, "on_timeout": "reset_error", "on_enter": "on_error", "on_exit": "clear_error"},
+            {"name": "estopped"},
+            {"name": "ignition_manual_on"},
+            {"name": "running_manual"},
+            ## These states are used when the user has pressed the start button
+            {"name": "starting_user", "timeout": start_timeout, "on_timeout": "trigger_error"},
+            {"name": "running_user"},
+            ## These states are used when another system has requested the motor to run
+            {"name": "starting_auto", "timeout": start_timeout, "on_timeout": "trigger_error"},
+            {"name": "running_auto"},
+        ]
 
     transitions = [
         {"trigger": "ignition_detected_on", "source": "ignition_off", "dest": "ignition_manual_on"},
@@ -51,8 +56,10 @@ class SmallMotorControlState:
         {"trigger": "unset_error", "source": "error", "dest": "ignition_off"},
     ]
 
-    def __init__(self, app):
+    def __init__(self, app, start_timeout: float = 30):
         self.app = app
+        # The start window follows the configured crank timing.
+        self.states = self.build_states(start_timeout)
 
         self.state_machine = StateMachine(
             states=self.states,
@@ -61,6 +68,11 @@ class SmallMotorControlState:
             initial="ignition_off",
             queued=True,
         )
+
+    def set_start_timeout(self, start_timeout: float):
+        """Change the start window. Applies from the next start."""
+        for name in ("starting_user", "starting_auto"):
+            self.state_machine.get_state(name).timeout = start_timeout
 
     def get_state_string(self):
         """
@@ -95,7 +107,7 @@ class SmallMotorControlState:
                 await self.reset_estop()
 
         elif s == "ignition_off":
-            if self.app.last_ignition_input:
+            if self.app.manual_ignition_detected():
                 await self.ignition_detected_on()
             elif self.app.check_start_command():
                 await self.user_run_start()
@@ -128,7 +140,7 @@ class SmallMotorControlState:
 
         elif s == "running_user":
             if not self.app.get_io_is_running():
-                await self.trigger_error()
+                await self.trigger_error(self.app.get_stopped_error())
             elif self.app.check_stop_command():
                 await self.stop_motor()
 
@@ -140,11 +152,11 @@ class SmallMotorControlState:
 
         elif s == "running_auto":
             if not self.app.get_io_is_running():
-                await self.trigger_error()
+                await self.trigger_error(self.app.get_stopped_error())
             elif not self.app.has_run_request():
                 await self.stop_motor()
 
-    async def trigger_error(self, error: str = "Problem running engine. Most likely out of fuel"):
+    async def trigger_error(self, error: str = DEFAULT_ERROR):
         """
         Set the state to error.
         """
