@@ -22,6 +22,11 @@ class FakePlatform:
         self.charging = False
         self.rpm_reading = None
         self.di_config = {}
+        # Local control inputs, by pin: level, and optionally a pulse count.
+        self.di_level = {}
+        self.di_count = {}
+        self.wake_config = {}
+        self.wake_reason = None
 
     @property
     def ignition_out(self):
@@ -43,12 +48,27 @@ class FakePlatform:
             return 12.0 if (self.ignition_out or self.key_on) else 0.0
         return 0.0 if self.charging else 12.0  # no-charge in
 
-    async def fetch_di_readings(self, pin):
+    async def fetch_di_readings(self, *pins):
+        if any(pin in self.di_level for pin in pins):
+            return [
+                DIReading(
+                    pin=pin,
+                    value=self.di_level.get(pin, False),
+                    pulse_count=self.di_count.get(pin),
+                )
+                for pin in pins
+            ]
         return self.rpm_reading and [self.rpm_reading]
 
-    async def set_di_config(self, pin, debounce_ms=None):
-        self.di_config[pin] = debounce_ms
+    async def set_di_config(self, pin, debounce_ms=None, wake_on_event=None):
+        if debounce_ms is not None:
+            self.di_config[pin] = debounce_ms
+        if wake_on_event is not None:
+            self.wake_config[pin] = wake_on_event
         return True
+
+    async def fetch_wake_reason(self):
+        return self.wake_reason
 
     async def set_do(self, pin, state):
         self.do[pin] = state
@@ -73,9 +93,9 @@ def clock(monkeypatch):
 
 @pytest.fixture
 def make_app(clock):
-    async def make(**config):
+    async def make(platform=None, **config):
         app = SmallMotorControlApplication()
-        app.platform_iface = FakePlatform()
+        app.platform_iface = platform or FakePlatform()
         app.published_ui = []
 
         async def update_channel_aggregate(channel, data, **kwargs):

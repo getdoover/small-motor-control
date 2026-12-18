@@ -23,3 +23,9 @@ class SmallMotorControlTags(tags.Tags):
     estop_warning_hidden = tags.Boolean(default=True)
     error_warning_hidden = tags.Boolean(default=True)
     manual_mode_warning_hidden = tags.Boolean(default=True)
+
+    # Local start/stop controls (Local Start Mode).
+    # Set by a local Stop when it is configured to hold off automatic starts.
+    local_stop_hold = tags.Boolean(default=False)
+    local_status = tags.String(default=None)
+    local_status_hidden = tags.Boolean(default=True)

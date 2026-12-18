@@ -7,6 +7,20 @@ STOP_ENERGISE_TO_RUN = "Energise to Run"
 STOP_ENERGISE_TO_STOP = "Energise to Stop"
 STOP_SOLENOID_MODES = [STOP_ENERGISE_TO_RUN, STOP_ENERGISE_TO_STOP]
 
+LOCAL_NONE = "None"
+LOCAL_1_WIRE = "1-Wire"
+LOCAL_2_WIRE = "2-Wire"
+LOCAL_3_WIRE = "3-Wire"
+LOCAL_START_MODES = [LOCAL_NONE, LOCAL_1_WIRE, LOCAL_2_WIRE, LOCAL_3_WIRE]
+
+STOP_CONTACT_NC = "Normally Closed"
+STOP_CONTACT_NO = "Normally Open"
+STOP_CONTACTS = [STOP_CONTACT_NC, STOP_CONTACT_NO]
+
+LOCAL_STOP_ALLOW_AUTO = "Allow Automatic Override"
+LOCAL_STOP_HOLD_OFF = "Hold Off Automatic Starts"
+LOCAL_STOP_AUTO_MODES = [LOCAL_STOP_ALLOW_AUTO, LOCAL_STOP_HOLD_OFF]
+
 # Seconds of horn warning before the first crank. Fixed, see StartAttempt.
 PRE_CRANK_SECS = 10
 # Slack after the last crank before a start is called failed.
@@ -240,10 +254,125 @@ class SmallMotorControlConfig(config.Schema):
         show_if=rpm_enabled,
     )
 
+    local_start_mode = config.Enum(
+        "Local Start Mode",
+        description=(
+            "Start and stop the engine from controls wired to digital inputs. "
+            "1-Wire: one momentary push button, press to start and press "
+            "again to stop. 2-Wire: one maintained switch, the engine runs "
+            "while it is closed. 3-Wire: separate momentary Start and Stop "
+            "buttons."
+        ),
+        default=LOCAL_NONE,
+        choices=LOCAL_START_MODES,
+        name="local_start_mode",
+    )
+    local_button_pin = config.Integer(
+        "Start/Stop Button Pin",
+        description=(
+            "Digital input (Pin 0-3) the normally open push button is wired "
+            "to. A press also wakes the device from sleep."
+        ),
+        default=2,
+        minimum=0,
+        maximum=3,
+        name="local_button_pin",
+        show_if=config.equal(local_start_mode, LOCAL_1_WIRE),
+    )
+    local_run_pin = config.Integer(
+        "Run Switch Pin",
+        description=(
+            "Digital input (Pin 0-3) the run switch is wired to. The engine "
+            "runs while the input is on. Switching it on also wakes the "
+            "device from sleep."
+        ),
+        default=2,
+        minimum=0,
+        maximum=3,
+        name="local_run_pin",
+        show_if=config.equal(local_start_mode, LOCAL_2_WIRE),
+    )
+    local_start_pin = config.Integer(
+        "Start Button Pin",
+        description=(
+            "Digital input (Pin 0-3) the normally open Start button is wired "
+            "to. A press also wakes the device from sleep."
+        ),
+        default=2,
+        minimum=0,
+        maximum=3,
+        name="local_start_pin",
+        show_if=config.equal(local_start_mode, LOCAL_3_WIRE),
+    )
+    local_stop_pin = config.Integer(
+        "Stop Button Pin",
+        description="Digital input (Pin 0-3) the Stop button is wired to.",
+        default=3,
+        minimum=0,
+        maximum=3,
+        name="local_stop_pin",
+        show_if=config.equal(local_start_mode, LOCAL_3_WIRE),
+    )
+    local_stop_contact = config.Enum(
+        "Stop Button Contact",
+        description=(
+            "Normally Closed: the input is on until Stop is pressed, so a "
+            "broken wire reads as Stop. Normally Open: the input is on only "
+            "while Stop is pressed."
+        ),
+        default=STOP_CONTACT_NC,
+        choices=STOP_CONTACTS,
+        name="local_stop_contact",
+        show_if=config.equal(local_start_mode, LOCAL_3_WIRE),
+    )
+    local_stop_auto_mode = config.Enum(
+        "After a Local Stop",
+        description=(
+            "Allow Automatic Override: another app that is still asking for "
+            "the engine can start it again after a local Stop. Hold Off "
+            "Automatic Starts: automatic starts stay blocked until Start is "
+            "pressed, locally or in the app."
+        ),
+        default=LOCAL_STOP_ALLOW_AUTO,
+        choices=LOCAL_STOP_AUTO_MODES,
+        name="local_stop_auto_mode",
+        show_if=config.equal(local_start_mode, LOCAL_3_WIRE),
+    )
+
     @property
     def energise_to_stop(self) -> bool:
         value = self.stop_solenoid_mode.value
         return str(getattr(value, "value", value)) == STOP_ENERGISE_TO_STOP
+
+    @staticmethod
+    def _choice(element) -> str:
+        value = element.value
+        return str(getattr(value, "value", value))
+
+    @property
+    def local_mode(self) -> str:
+        return self._choice(self.local_start_mode)
+
+    @property
+    def local_input_pin(self) -> int | None:
+        """The input that starts the engine in the current local mode."""
+        element = {
+            LOCAL_1_WIRE: self.local_button_pin,
+            LOCAL_2_WIRE: self.local_run_pin,
+            LOCAL_3_WIRE: self.local_start_pin,
+        }.get(self.local_mode)
+        return None if element is None else int(element.value)
+
+    @property
+    def local_stop_is_nc(self) -> bool:
+        return self._choice(self.local_stop_contact) == STOP_CONTACT_NC
+
+    @property
+    def local_stop_holds_off_auto(self) -> bool:
+        return (
+            self.local_mode == LOCAL_3_WIRE
+            and self._choice(self.local_stop_auto_mode) == LOCAL_STOP_HOLD_OFF
+        )
 
     @property
     def start_timeout_secs(self) -> float:

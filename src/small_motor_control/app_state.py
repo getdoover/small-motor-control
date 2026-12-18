@@ -147,13 +147,15 @@ class SmallMotorControlState:
         elif s == "starting_auto":
             if self.app.get_io_is_running():
                 await self.auto_has_started()
-            elif not self.app.has_run_request():
+            elif not self.app.has_run_request() or self.app.take_local_stop_press():
                 await self.stop_motor()
 
         elif s == "running_auto":
             if not self.app.get_io_is_running():
                 await self.trigger_error(self.app.get_stopped_error())
-            elif not self.app.has_run_request():
+            elif not self.app.has_run_request() or self.app.take_local_stop_press():
+                # A local Stop stops this run too. If the request is still
+                # there the engine is started again, horn warning and all.
                 await self.stop_motor()
 
     async def trigger_error(self, error: str = DEFAULT_ERROR):

@@ -4,7 +4,19 @@ import time
 from pydoover.docker import Application
 from pydoover import ui
 
-from .app_config import PRE_CRANK_SECS, SmallMotorControlConfig
+from .app_config import (
+    LOCAL_1_WIRE,
+    LOCAL_2_WIRE,
+    LOCAL_3_WIRE,
+    LOCAL_NONE,
+    PRE_CRANK_SECS,
+    SmallMotorControlConfig,
+)
+from .local_control import (
+    WAKE_PRESS_MAX_UPTIME_SECS,
+    PressDetector,
+    device_uptime_secs,
+)
 from .app_notifications import SmallMotorControlNotifications
 from .app_state import DEFAULT_ERROR, SmallMotorControlState
 from .app_tags import SmallMotorControlTags
@@ -22,6 +34,9 @@ IGNITION_RELEASE_SETTLE_SECS = 2
 # After we stop the engine it keeps turning for a while. Only once it has had
 # this long to come to rest is a turning engine one that we are not running.
 SPIN_DOWN_SECS = 15
+
+# States in which this app is starting or running the engine.
+OWNED_STATES = ("starting_user", "running_user", "starting_auto", "running_auto")
 
 
 class StartAttempt:
@@ -102,6 +117,19 @@ class SmallMotorControlApplication(Application):
         self.rpm_sensor = None
         self._applied_rpm_settings = None
         self._rpm_pin = None
+
+        # Local start/stop controls (Local Start Mode).
+        self._applied_local_settings = None
+        self._local_wake_pin = None
+        self.reset_local_inputs()
+        # This loop's local Stop, however it was given. Taken once by a run
+        # that an automatic request owns, so the request can start it again.
+        self._local_stop_press = False
+        # After a local Stop of an automatic run, the request waits for the
+        # engine to actually stop before it may start it again.
+        self._local_stop_settling = False
+        # The press that woke the device, waiting for the first loop.
+        self._wake_press = False
         # The UI has already read the config for itself by this point.
         await self.follow_config(republish_ui=False)
 
@@ -122,6 +150,7 @@ class SmallMotorControlApplication(Application):
         self._clear_error_command = False
 
         await self.update_inputs()
+        await self.check_wake_press()
 
     async def main_loop(self):
 
@@ -129,6 +158,7 @@ class SmallMotorControlApplication(Application):
         await self.update_inputs()
 
         self.take_pending_commands()
+        await self.apply_local_control(self.state.state)
         state = await self.state.spin_state()
 
         await self.update_tags(state)
@@ -176,7 +206,9 @@ class SmallMotorControlApplication(Application):
 
         # Worked out before the ignition is written, from what it was.
         # Stop pressed on an engine we did not start (e.g. hand-started).
-        stop_pressed = state == "ignition_off" and self._stop_command
+        stop_pressed = state == "ignition_off" and (
+            self._stop_command or self._local_stop_press
+        )
         stop = self.get_stop_solenoid_state(state, ignition, stop_pressed)
 
         await self.set_ignition(ignition)
@@ -203,6 +235,7 @@ class SmallMotorControlApplication(Application):
         """Pick up config changes, which arrive without the app restarting."""
         # Takes effect from the next start; one in progress keeps its timing.
         self.state.set_start_timeout(self.config.start_timeout_secs)
+        await self.follow_local_config()
 
         settings = self.config.rpm_settings
         if settings == self._applied_rpm_settings:
@@ -242,6 +275,218 @@ class SmallMotorControlApplication(Application):
                 f"Could not set a {debounce_ms} ms debounce on RPM pin {pin}; "
                 "RPM may read low at speed"
             )
+
+    def reset_local_inputs(self):
+        """Forget the local inputs, so the next reading is a fresh baseline."""
+        self._local_start_detector = PressDetector()
+        self._local_stop_detector = PressDetector()
+        self._local_input_level = None
+        self._local_start_event = False
+        self._local_stop_event = False
+        self._local_stop_active = False
+        self._local_run_rose = False
+        self._local_run_fell = False
+
+    async def follow_local_config(self):
+        """Pick up a change of local start mode or of its inputs."""
+        cfg = self.config
+        mode = cfg.local_mode
+        three_wire = mode == LOCAL_3_WIRE
+        settings = (
+            mode,
+            cfg.local_input_pin,
+            int(cfg.local_stop_pin.value) if three_wire else None,
+            cfg.local_stop_is_nc if three_wire else None,
+            cfg.local_stop_holds_off_auto,
+        )
+        previous = self._applied_local_settings
+        if settings == previous:
+            return
+        self._applied_local_settings = settings
+        self.reset_local_inputs()
+
+        # Not at startup: a hold set before the device slept still stands.
+        if previous is not None and not cfg.local_stop_holds_off_auto:
+            await self.tags.local_stop_hold.set(False)
+
+        # The start input wakes the device, so the controls work while it
+        # sleeps. With no local mode, no input is touched.
+        wake_pin = cfg.local_input_pin
+        if self._local_wake_pin is not None and self._local_wake_pin != wake_pin:
+            await self.set_wake_on_input(self._local_wake_pin, False)
+        if wake_pin is not None:
+            await self.set_wake_on_input(wake_pin, True)
+        self._local_wake_pin = wake_pin
+
+    async def set_wake_on_input(self, pin: int, wake: bool):
+        try:
+            result = await self.platform_iface.set_di_config(pin, wake_on_event=wake)
+        except Exception as e:
+            result = None
+            log.error(f"Error setting wake-on-input for pin {pin}: {e}", exc_info=e)
+        if result is None and wake:
+            log.warning(
+                f"Could not set input {pin} to wake the device; the local "
+                "start control will not work while the device sleeps"
+            )
+
+    async def check_wake_press(self):
+        """Treat the button press that woke the device as a press."""
+        # A run switch needs nothing here: it is still on when we get going.
+        if self.config.local_mode not in (LOCAL_1_WIRE, LOCAL_3_WIRE):
+            return
+        pin = self.config.local_input_pin
+        try:
+            reason = await self.platform_iface.fetch_wake_reason()
+        except Exception as e:
+            log.warning(f"Could not read why the device woke: {e}")
+            return
+        if reason != f"di_{pin}_event":
+            return
+        uptime = device_uptime_secs()
+        if uptime is None or uptime > WAKE_PRESS_MAX_UPTIME_SECS:
+            log.info(f"Woken by input {pin}, but too long ago to act on")
+            return
+        log.info(f"Woken by the local start button on input {pin}")
+        self._wake_press = True
+
+    async def update_local_inputs(self):
+        self._local_start_event = False
+        self._local_stop_event = False
+        self._local_run_rose = False
+        self._local_run_fell = False
+
+        mode = self.config.local_mode
+        if mode == LOCAL_NONE:
+            return
+        pins = [self.config.local_input_pin]
+        if mode == LOCAL_3_WIRE:
+            pins.append(int(self.config.local_stop_pin.value))
+
+        try:
+            readings = await self.platform_iface.fetch_di_readings(*pins)
+        except Exception as e:
+            readings = None
+            log.error(f"Error reading the local control inputs: {e}", exc_info=e)
+        if not readings or len(readings) != len(pins):
+            # Ride through a failed read on what was last seen.
+            return
+
+        level = bool(readings[0].value)
+        previous = self._local_input_level
+        self._local_input_level = level
+        if mode == LOCAL_2_WIRE:
+            if previous is not None:
+                self._local_run_rose = level and not previous
+                self._local_run_fell = previous and not level
+            return
+
+        self._local_start_event = self._local_start_detector.update(
+            level, readings[0].pulse_count
+        )
+        if mode == LOCAL_3_WIRE:
+            stop_level = bool(readings[1].value)
+            active = not stop_level if self.config.local_stop_is_nc else stop_level
+            self._local_stop_active = active
+            self._local_stop_event = self._local_stop_detector.update(
+                active, readings[1].pulse_count
+            )
+
+    async def apply_local_control(self, state: str):
+        """Turn this loop's local inputs into start and stop commands."""
+        self._local_stop_press = False
+        if (
+            self._local_stop_settling
+            and state == "ignition_off"
+            and not self.get_io_is_running()
+        ):
+            self._local_stop_settling = False
+
+        # A Start from the app also releases a local Stop's hold.
+        if self._start_command and self.local_hold_active():
+            await self.tags.local_stop_hold.set(False)
+            if self.run_request_reason() is not None:
+                # The automatic request takes the engine from here.
+                self._start_command = False
+
+        mode = self.config.local_mode
+        if mode == LOCAL_NONE:
+            return
+
+        start_press = self._local_start_event or self._wake_press
+        self._wake_press = False
+
+        if mode == LOCAL_1_WIRE:
+            if start_press:
+                if state in OWNED_STATES or self.running_without_us(state):
+                    self._local_stop_press = True
+                else:
+                    self.local_start(state)
+
+        elif mode == LOCAL_2_WIRE:
+            if self._local_run_rose and state == "error":
+                # Switching off and on again retries after a problem.
+                self._clear_error_command = True
+            if self._local_run_fell:
+                self._local_stop_press = True
+
+        elif mode == LOCAL_3_WIRE:
+            # Stop wins over a Start pressed with it.
+            if self._local_stop_event or self._local_stop_active:
+                if self._local_stop_event:
+                    self._local_stop_press = True
+                    if self.config.local_stop_holds_off_auto:
+                        await self.tags.local_stop_hold.set(True)
+            elif start_press:
+                if self.local_hold_active():
+                    await self.tags.local_stop_hold.set(False)
+                self.local_start(state)
+
+    def local_start(self, state: str):
+        if self.running_without_us(state):
+            return  # already running; never crank into it
+        if state == "error":
+            self._clear_error_command = True
+        # With an automatic request waiting, the request owns the run, so the
+        # engine still stops when the request ends.
+        if not self.auto_request_active():
+            self._start_command = True
+
+    def local_run_request(self) -> bool:
+        """Whether a 2-wire run switch is asking for the engine."""
+        return (
+            self.config.local_mode == LOCAL_2_WIRE
+            and bool(self._local_input_level)
+        )
+
+    def local_stop_active(self) -> bool:
+        """Whether a 3-wire Stop is being held (or its wire is broken)."""
+        return self._local_stop_active
+
+    def local_hold_active(self) -> bool:
+        """Whether a local Stop is holding off automatic starts."""
+        return (
+            self.config.local_stop_holds_off_auto
+            and bool(self.tags.local_stop_hold.get())
+        )
+
+    def auto_request_active(self) -> bool:
+        """Whether another app's run request currently counts."""
+        return self.run_request_reason() is not None and not self.local_hold_active()
+
+    def take_local_stop_press(self) -> bool:
+        pressed = self._local_stop_press
+        self._local_stop_press = False
+        if pressed:
+            self._local_stop_settling = True
+        return pressed
+
+    async def check_can_shutdown(self) -> bool:
+        # With local controls the device may have been woken just to run the
+        # engine, so it must not go back to sleep with the engine in hand.
+        if self.config.local_mode == LOCAL_NONE:
+            return True
+        return self.state.state not in OWNED_STATES and not self.local_run_request()
 
     async def republish_ui(self):
         """Show or hide the RPM gauge and redraw its bands."""
@@ -289,6 +534,8 @@ class SmallMotorControlApplication(Application):
             )
             self.rpm_sensor.update(readings[0] if readings else None)
 
+        await self.update_local_inputs()
+
     async def update_tags(self, state: str):
         await self.tags.state.set(self.state.state)
         await self.tags.app_display_name.set(f"{self.app_display_name} - {self.state.get_state_string()}")
@@ -309,26 +556,46 @@ class SmallMotorControlApplication(Application):
             state in ["ignition_manual_on", "running_manual"]
             or (unowned and not can_stop_unowned)
         )
+        # A run switch holds the engine on the same way another app does.
         auto = (
                 not estopped and not errored and not manual
-                and self.run_request_reason() is not None
+                and (self.auto_request_active() or self.local_run_request())
         )
         stoppable = (
                 not estopped and not errored and not manual and not auto
                 and (state in ["starting_user", "running_user"] or can_stop_unowned)
         )
-        startable = not (estopped or errored or manual or auto or stoppable)
+        # A held local Stop blocks every start, so Start is not offered.
+        startable = not (
+            estopped or errored or manual or auto or stoppable
+            or self.local_stop_active()
+        )
+
+        if self.local_stop_active():
+            local_status = "Stop active - starting blocked"
+        elif self.local_hold_active():
+            local_status = "Stopped locally - automatic starts held off"
+        elif self.local_run_request():
+            local_status = "Run switch on"
+        else:
+            local_status = None
+        await self.tags.local_status.set(local_status)
+        await self.tags.local_status_hidden.set(local_status is None)
 
         await self.tags.estop_warning_hidden.set(not estopped)
         await self.tags.error_warning_hidden.set(not errored)
         await self.tags.clear_error_hidden.set(not errored)
         await self.tags.manual_mode_warning_hidden.set(not manual)
-        await self.tags.auto_reason_hidden.set(not auto)
+        await self.tags.auto_reason_hidden.set(
+            not (auto and self.auto_request_active())
+        )
         await self.tags.stop_now_hidden.set(not stoppable)
         await self.tags.start_now_hidden.set(not startable)
 
     def has_run_request(self) -> bool:
-        return self.run_request_reason() is not None
+        if self.local_stop_active() or self._local_stop_settling:
+            return False
+        return self.auto_request_active() or self.local_run_request()
 
     def run_request_reason(self) -> str | None:
         return self.tags.run_request_reason.get()
@@ -377,12 +644,16 @@ class SmallMotorControlApplication(Application):
         return True
 
     def check_start_command(self):
-        # Set by the start_now button handler
-        return self._start_command
+        # Set by the start_now button handler, or by a local start control
+        return self._start_command and not self.local_stop_active()
 
     def check_stop_command(self):
-        # Set by the stop_now button handler
-        return self._stop_command
+        # Set by the stop_now button handler, or by a local stop control
+        return (
+            self._stop_command
+            or self._local_stop_press
+            or self.local_stop_active()
+        )
 
     def check_clear_error_command(self):
         # Set by the clear_error button handler

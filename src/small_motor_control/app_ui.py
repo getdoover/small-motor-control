@@ -57,6 +57,14 @@ class SmallMotorControlUI(ui.UI, display_name=SmallMotorControlTags.app_display_
         hidden=SmallMotorControlTags.auto_reason_hidden,
     )
 
+    # What the local start/stop controls are doing, when it affects the app.
+    local_status = ui.TextVariable(
+        "Local Control",
+        name="local_status",
+        value=SmallMotorControlTags.local_status,
+        hidden=SmallMotorControlTags.local_status_hidden,
+    )
+
     estop_warning = ui.WarningIndicator(
         "Engine Estopped",
         name="estop_warning",
